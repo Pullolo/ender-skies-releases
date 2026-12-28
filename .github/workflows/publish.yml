@@ -1,0 +1,50 @@
+# Turns what is pushed to the branch `incoming` into a release: the files of one version, cut into pieces, `release.json`
+# with its tag and their checksums, and `notes.md`. Only the owner can push there. The branch is gone afterwards.
+name: Publish
+
+on:
+  push:
+    branches: [incoming]
+
+permissions:
+  contents: write
+
+concurrency: publish
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Put the pieces together and check them
+        run: |
+          set -euo pipefail
+          tag=$(jq -er .tag release.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$tag is not the tag of a version"; exit 1; }
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          mkdir -p out
+          jq -er '.files[] | [.name, .sha256] | @tsv' release.json | while IFS=$'\t' read -r name hash; do
+            [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::a name that is not allowed: $name"; exit 1; }
+            cat "files/$name".part[0-9][0-9][0-9] > "out/$name"
+            echo "$hash  out/$name" | sha256sum --check
+          done
+          ls -l out
+
+      - name: Release it
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" > /dev/null 2>&1 && { echo "::error::$TAG is there already"; exit 1; }
+          # Nobody sees it before all files are there.
+          gh release create "$TAG" --draft --target main --title "Ender Skies ${TAG#v}" --notes-file notes.md out/*
+          gh release edit "$TAG" --draft=false --latest
+
+      - name: Remove the branch
+        if: always()
+        run: gh api --method DELETE "repos/$GH_REPO/git/refs/heads/incoming"
